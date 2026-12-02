@@ -11,3 +11,5 @@ pdffanyi_*/
 runtest*.pdf
 runtest*.log
 .env.local
+!tests/fixtures/
+!tests/fixtures/**

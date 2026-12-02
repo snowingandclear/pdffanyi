@@ -1,0 +1,219 @@
+{
+  "name": "comic",
+  "source_languages": [
+    "ja"
+  ],
+  "target_language": "zh",
+  "extraction": "ocr",
+  "filter_mode": "comic",
+  "filters": [
+    "confidence",
+    "comic"
+  ],
+  "translate_tables": true,
+  "translate_headers_footers": false,
+  "translate_watermarks": false,
+  "translate_ui": false,
+  "prompt_role": "你是漫画与绘画教程的专业译者，忠实翻译说明文字，保留步骤编号与专有名词。",
+  "prompt_extra": "不要翻译拟声词、画面内的装饰字、软件界面按钮；不确定时保留原文。",
+  "filter_options": {
+    "OCR_CONFIDENCE_THRESHOLD": 0.55,
+    "ART_REGION_ENABLED": true,
+    "ART_REGION_STEP": 8,
+    "ART_REGION_SAT": 0.22,
+    "ART_REGION_MIN_MX": 0.12,
+    "ART_REGION_DILATE": 1,
+    "ART_REGION_MIN_AREA": 300000,
+    "ART_REGION_MAX_RATIO": 0.55,
+    "ART_REGIONS_MANUAL": {
+      "12": [
+        [
+          2880,
+          640,
+          3520,
+          1640
+        ]
+      ],
+      "13": [
+        [
+          2552,
+          2544,
+          3872,
+          3680
+        ]
+      ]
+    },
+    "UI_LABEL_TRANSLATE": false,
+    "BAND_TITLE_MIN_W_RATIO": 0.22,
+    "BAND_TITLE_MIN_H": 100,
+    "BAND_TITLE_MIN_BRIGHT": 0.18,
+    "BAND_TITLE_MIN_CJK_SCORE": 0.45,
+    "STEP_ANNOTATION_BRIGHT_MIN": 0.72,
+    "DIALOGUE_MAX_LEN": 14,
+    "DIALOGUE_BG_UNIQUE": 180,
+    "WATERMARK_TEXT_PATTERNS": [
+      "素材.{0,3}工[房坊]",
+      "cgart",
+      "z-lib",
+      "libgen",
+      "www\\."
+    ],
+    "TOC_FORCE_REGIONS_MANUAL": {
+      "5": [
+        [
+          450,
+          500,
+          2150,
+          2800
+        ],
+        [
+          2300,
+          3150,
+          3950,
+          5300
+        ]
+      ],
+      "6": [
+        [
+          2039,
+          800,
+          3800,
+          2000
+        ],
+        [
+          450,
+          3400,
+          2000,
+          4450
+        ]
+      ],
+      "7": [
+        [
+          2350,
+          2300,
+          3950,
+          4250
+        ]
+      ],
+      "23": [
+        [
+          2350,
+          2300,
+          3950,
+          4100
+        ]
+      ]
+    },
+    "SKIP_REGIONS_MANUAL": {
+      "12": [
+        [
+          653,
+          3837,
+          2769,
+          4155
+        ]
+      ],
+      "13": [
+        [
+          2360,
+          2099,
+          3134,
+          2200
+        ]
+      ]
+    },
+    "WATERMARK_BAND_PAGES": {
+      "3": [
+        [
+          180,
+          240,
+          2140,
+          470
+        ],
+        [
+          180,
+          1500,
+          2140,
+          1730
+        ],
+        [
+          180,
+          2760,
+          2140,
+          3000
+        ]
+      ],
+      "9": [
+        [
+          180,
+          240,
+          2140,
+          470
+        ],
+        [
+          180,
+          1500,
+          2140,
+          1730
+        ],
+        [
+          180,
+          2760,
+          2140,
+          3000
+        ]
+      ],
+      "27": [
+        [
+          180,
+          240,
+          2140,
+          470
+        ]
+      ],
+      "105": [
+        [
+          180,
+          240,
+          2140,
+          470
+        ]
+      ],
+      "117": [
+        [
+          180,
+          1500,
+          2140,
+          1730
+        ],
+        [
+          180,
+          2760,
+          2140,
+          3000
+        ]
+      ],
+      "129": [
+        [
+          180,
+          240,
+          2140,
+          470
+        ],
+        [
+          180,
+          1500,
+          2140,
+          1730
+        ],
+        [
+          180,
+          2760,
+          2140,
+          3000
+        ]
+      ]
+    }
+  },
+  "translate_illustrations": false
+}

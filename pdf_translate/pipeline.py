@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -8,12 +10,17 @@ from shutil import which
 from PIL import Image
 import numpy as np
 
+from extract.router import ExtractionRouter
+from glossary.loader import Glossary
+from languages.registry import LanguageRegistry
 from pdf_translate.layout import group_lines
 from pdf_translate.ocr_engine import OCRRegion, TesseractOCR
 from pdf_translate.page_filter import PageFilter
 from pdf_translate.pdfwriter import make_pdf
-from pdf_translate.renderer import Renderer
+from pdf_translate.renderer import FontManager, Renderer
+from pdf_translate.textpdf import write_text_pdf
 from pdf_translate.translator import Translator
+from profiles.loader import load_profile
 
 
 def _prompt_engine(config):
@@ -64,7 +71,10 @@ def _prompt_engine(config):
 class Pipeline:
     """PDF翻译主流程: 渲染→OCR→过滤→翻译→重绘→合成PDF"""
 
-    def __init__(self, config, ocr=None, translator=None, page_filter=None):
+    def __init__(self, config, ocr=None, translator=None, page_filter=None,
+                 source=None, target=None, profile=None, extractor=None,
+                 mode=None, glossary=None, output_mode="image",
+                 illustrations=None):
         """初始化翻译管道
 
         Args:
@@ -72,9 +82,38 @@ class Pipeline:
             ocr: OCR引擎实例
             translator: 翻译器实例
             page_filter: 页面过滤器实例
+            source: 源语言 (auto/zh/ja/en), 默认取 Profile/config
+            target: 目标语言, 默认取 Profile/config
+            profile: Profile 对象或名称/路径
+            extractor: 自定义提取路由
+            mode: 提取模式 auto/digital/ocr/hybrid
+            glossary: 术语表路径或 Glossary
+            output_mode: image(默认) / text(数字PDF可选中文本)
+            illustrations: 插图内文字 None=按Profile / True=翻译 / False=保留原文
         """
         self.config = config
-        self.ocr = ocr or TesseractOCR()
+        self.languages = LanguageRegistry()
+        if profile is None or isinstance(profile, str):
+            profile = load_profile(profile or "general")
+        self.profile = profile
+        self.source = (
+            source
+            or profile.default_source(getattr(config, "DEFAULT_SOURCE", "auto"))
+        )
+        self.target = target or profile.target_language or getattr(
+            config, "DEFAULT_TARGET", "zh"
+        )
+        self.output_mode = output_mode or "image"
+        self.mode = mode or profile.extraction
+        self.ocr = ocr or TesseractOCR(
+            lang=self.languages.ocr_pack(self.source, self.target)
+        )
+        self.fonts = FontManager(profile.font_candidates or None)
+        if glossary is None:
+            glossary = Glossary.load(profile.glossary) if profile.glossary else None
+        elif isinstance(glossary, str):
+            glossary = Glossary.load(glossary)
+        self.glossary = glossary
         if translator is None:
             engine = getattr(config, "TRANSLATE_ENGINE", "google")
             kwargs = {
@@ -87,6 +126,12 @@ class Pipeline:
                 "opencode_url": getattr(config, "OPENCODE_URL", ""),
                 "opencode_user": getattr(config, "OPENCODE_USER", ""),
                 "opencode_pass": getattr(config, "OPENCODE_PASS", ""),
+                "source": self.source,
+                "target": self.target,
+                "glossary": glossary,
+                "protect_patterns": profile.protect_patterns,
+                "prompt_role": profile.prompt_role,
+                "prompt_extra": profile.prompt_extra,
             }
             if engine == "llm":
                 kwargs["max_batch_chars"] = getattr(
@@ -98,10 +143,17 @@ class Pipeline:
             self.translator = Translator(**kwargs)
         else:
             self.translator = translator
-        self.page_filter = page_filter or PageFilter(config)
+        self.page_filter = page_filter or PageFilter(
+            profile.filter_config(config), profile=profile,
+            translate_illustrations=illustrations,
+        )
+        self.router = extractor or ExtractionRouter(
+            profile, self.ocr, mode=self.mode,
+            output_mode=self.output_mode,
+        )
 
     def run(self, pdf_path, output_path, pages=None, dpi=None, debug=False,
-            workdir=None, fresh=False):
+            workdir=None, fresh=False, mode=None, output_mode=None):
         """执行PDF翻译主流程
 
         Args:
@@ -113,6 +165,12 @@ class Pipeline:
             workdir: 工作目录
             fresh: 是否强制重新翻译 (忽略断点)
         """
+        if mode:
+            self.mode = mode
+            self.router.mode = mode
+        self.output_mode = output_mode or self.output_mode
+        if hasattr(self.router, "allow_hybrid"):
+            self.router.allow_hybrid = self.output_mode != "text"
         dpi = dpi or self.config.RENDER_DPI
         if not which("pdftoppm"):
             raise RuntimeError("poppler not installed: pkg install poppler")
@@ -127,7 +185,7 @@ class Pipeline:
         ck_dir = self._checkpoint_dir(output_path)
         done = set()
         if not fresh:
-            loaded = self._load_checkpoint(ck_dir, total, pages, dpi)
+            loaded = self._load_checkpoint(ck_dir, total, pages, dpi, self._checkpoint_meta())
             if loaded is None and os.path.exists(ck_dir):
                 print(f"[checkpoint] 参数不匹配, 丢弃旧断点: {ck_dir}", flush=True)
                 shutil.rmtree(ck_dir, ignore_errors=True)
@@ -146,7 +204,14 @@ class Pipeline:
         elif os.path.exists(ck_dir):
             shutil.rmtree(ck_dir, ignore_errors=True)
         os.makedirs(ck_dir, exist_ok=True)
-        self._save_checkpoint(ck_dir, total, pages, dpi, done)
+        text_pages = {}
+        if self.output_mode == "text":
+            for p in done:
+                items = self._load_text_page(ck_dir, p + 1)
+                if items is not None:
+                    text_pages[p + 1] = items
+            done = {p for p in done if (p + 1) in text_pages}
+        self._save_checkpoint(ck_dir, total, pages, dpi, done, self._checkpoint_meta())
         jpegs = sorted(
             (os.path.join(ck_dir, f"p{p + 1:04d}.jpg") for p in done),
             key=lambda x: int(os.path.basename(x)[1:5]),
@@ -158,10 +223,30 @@ class Pipeline:
                     continue
                 print(f"\n[page {page_no + 1}/{total}] rendering...", flush=True)
                 png_path = self._render_page(pdf_path, page_no + 1, dpi, ck_dir)
-                print(f"[page {page_no + 1}] OCR...", flush=True)
+                print(f"[page {page_no + 1}] extracting...", flush=True)
                 img = Image.open(png_path).convert("RGB")
-                regions = self.ocr.recognize(png_path, dpi=dpi)
-                regions = self._rescue_low_conf(regions, img, dpi)
+                content = self.router.extract(
+                    pdf_path, page_no + 1, dpi,
+                    png_path=png_path, image=img,
+                )
+                regions = content.regions
+                if (
+                    self.output_mode == "text"
+                    and content.source != "digital"
+                    and regions
+                ):
+                    raise RuntimeError(
+                        "text 输出模式要求所有有文字的页均为数字文字层; "
+                        f"第 {page_no + 1} 页识别为 {content.source}, 请改用 "
+                        "--output-mode image 或 --mode digital"
+                    )
+                if content.source in ("ocr", "hybrid"):
+                    regions = self._rescue_low_conf(regions, img, dpi)
+                print(
+                    f"[page {page_no + 1}] extract={content.source} "
+                    f"({len(regions)} boxes, {content.text_chars} chars)",
+                    flush=True,
+                )
                 img_arr = np.asarray(img)
                 decision = self.page_filter.apply(img_arr, regions, page_no + 1)
                 kept = decision.kept
@@ -170,15 +255,25 @@ class Pipeline:
                     f"{k}={v[0]}/{v[1]}" for k, v in stats.items()
                 )
                 print(
-                    f"[page {page_no + 1}] {len(regions)} boxes, "
-                    f"kept {len(kept)} (插画页={decision.is_illustration_page}, "
-                    f"{stats_str})",
+                    f"[page {page_no + 1}] kept {len(kept)} "
+                    f"(插画页={decision.is_illustration_page}, {stats_str})",
                     flush=True,
                 )
                 lines = group_lines(kept)
                 if lines:
-                    print(f"[page {page_no + 1}] translating {len(lines)} lines...", flush=True)
-                    translated = self.translator.translate_lines([line.text for line in lines])
+                    page_source = self.source
+                    if page_source in ("auto", "", None):
+                        page_source = self.languages.detect(
+                            "".join(line.text for line in lines)
+                        ) or "auto"
+                    print(
+                        f"[page {page_no + 1}] translating {len(lines)} lines "
+                        f"(src={page_source})...",
+                        flush=True,
+                    )
+                    translated = self.translator.translate_lines(
+                        [line.text for line in lines], source=page_source
+                    )
                     missing = sum(1 for zh in translated if not zh)
                     if missing:
                         print(
@@ -186,49 +281,92 @@ class Pipeline:
                             f"该页将保留原文",
                             flush=True,
                         )
-                    renderer = Renderer(img)
-                    for line, zh in zip(lines, translated):
-                        if not zh:
-                            continue
+                    if self.output_mode == "text":
+                        items = self._text_items(lines, translated)
+                        text_pages[page_no + 1] = items
+                        self._save_text_page(ck_dir, page_no + 1, items)
+                    else:
+                        renderer = Renderer(
+                            img, fonts=self.fonts,
+                            min_font_size=self.profile.min_font_size,
+                            max_font_size=self.profile.max_font_size,
+                        )
+                        for line, zh in zip(lines, translated):
+                            if not zh:
+                                continue
+                            if debug:
+                                print(f"    {line.text}  =>  {zh}")
+                            first = line.regions[0] if line.regions else None
+                            orig_color = getattr(first, "color", None)
+                            fill = orig_color or renderer.text_color(
+                                line.x_min, line.y_min,
+                                line.x_max, line.y_max,
+                            )
+                            text_height = getattr(first, "font_size", None)
+                            if not text_height:
+                                text_height = line.text_height
+                                measured = renderer.measure_text_size(
+                                    line.x_min, line.y_min,
+                                    line.x_max, line.y_max,
+                                    vertical=line.vertical,
+                                )
+                                if measured:
+                                    text_height = measured
+                            words = [
+                                w for r in line.regions for w in r.words
+                            ]
+                            renderer.erase(
+                                line.x_min, line.y_min,
+                                line.x_max, line.y_max,
+                                words=words,
+                            )
+                            if line.vertical:
+                                renderer.draw_vertical(
+                                    zh, line.x_min, line.y_min,
+                                    line.x_max, line.y_max,
+                                    fill=fill, text_height=text_height,
+                                )
+                            else:
+                                renderer.draw_horizontal(
+                                    zh, line.x_min, line.y_min,
+                                    line.x_max, line.y_max,
+                                    fill=fill, text_height=text_height,
+                                )
+                        renderer.sync()
+                        img = renderer.image
                         if debug:
-                            print(f"    {line.text}  =>  {zh}")
-                        fill = renderer.text_color(
-                            line.x_min, line.y_min, line.x_max, line.y_max
-                        )
-                        text_height = line.text_height
-                        measured = renderer.measure_text_size(
-                            line.x_min, line.y_min, line.x_max, line.y_max,
-                            vertical=line.vertical,
-                        )
-                        if measured:
-                            text_height = measured
-                        words = [
-                            w for r in line.regions for w in r.words
-                        ]
-                        renderer.erase(
-                            line.x_min, line.y_min, line.x_max, line.y_max,
-                            words=words,
-                        )
-                        if line.vertical:
-                            renderer.draw_vertical(zh, line.x_min, line.y_min, line.x_max, line.y_max, fill=fill, text_height=text_height)
-                        else:
-                            renderer.draw_horizontal(zh, line.x_min, line.y_min, line.x_max, line.y_max, fill=fill, text_height=text_height)
-                    renderer.sync()
-                    img = renderer.image
-                    if debug:
-                        dbg = os.path.join(workdir, f"_debug_{page_no + 1}.png")
-                        img.save(dbg)
-                        print(f"[page {page_no + 1}] debug: {dbg}")
+                            dbg = os.path.join(
+                                workdir, f"_debug_{page_no + 1}.png"
+                            )
+                            img.save(dbg)
+                            print(f"[page {page_no + 1}] debug: {dbg}")
+                if self.output_mode == "text" and (page_no + 1) not in text_pages:
+                    text_pages[page_no + 1] = []
+                    self._save_text_page(ck_dir, page_no + 1, [])
                 jpeg_path = os.path.join(ck_dir, f"p{page_no + 1:04d}.jpg")
                 img.save(jpeg_path, format="JPEG", quality=88, dpi=(dpi, dpi))
                 jpegs.append(jpeg_path)
                 done.add(page_no)
-                self._save_checkpoint(ck_dir, total, pages, dpi, done)
+                self._save_checkpoint(ck_dir, total, pages, dpi, done, self._checkpoint_meta())
                 os.remove(png_path)
-            make_pdf(jpegs, output_path)
+            if self.output_mode == "text":
+                write_text_pdf(
+                    pdf_path, output_path, text_pages,
+                    self.fonts.font_path,
+                )
+            else:
+                jpegs.sort(
+                    key=lambda path: int(
+                        os.path.basename(path)[1:5]
+                    )
+                )
+                make_pdf(jpegs, output_path)
             shutil.rmtree(ck_dir, ignore_errors=True)
         finally:
-            pass
+            try:
+                self.router.close()
+            except Exception:
+                pass
         print(f"\nDONE: {output_path} ({len(jpegs)} pages)")
 
     @staticmethod
@@ -239,8 +377,37 @@ class Pipeline:
             os.path.basename(output_path) + "_checkpoints",
         )
 
+    def _checkpoint_meta(self):
+        """影响断点兼容性的参数指纹。"""
+        glossary = self.glossary
+        entries = getattr(glossary, "entries", []) if glossary else []
+        glossary_hash = hashlib.sha1(
+            json.dumps(entries, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest() if entries else ""
+        profile_hash = hashlib.sha1(
+            json.dumps(
+                self.profile.to_dict(), sort_keys=True,
+                ensure_ascii=False, default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        return {
+            "extractor": "hybrid-v1",
+            "mode": self.mode,
+            "output_mode": self.output_mode,
+            "illustrations": getattr(
+                self.page_filter, "translate_illustrations", None
+            ),
+            "profile": self.profile.name,
+            "profile_hash": profile_hash,
+            "source": self.source,
+            "target": self.target,
+            "engine": getattr(self.translator, "engine", ""),
+            "glossary": len(entries),
+            "glossary_hash": glossary_hash,
+        }
+
     @staticmethod
-    def _save_checkpoint(ck_dir, total, pages, dpi, done):
+    def _save_checkpoint(ck_dir, total, pages, dpi, done, extra=None):
         """保存断点信息到 meta.json"""
         import json
         meta = {
@@ -250,6 +417,7 @@ class Pipeline:
             "dpi": dpi,
             "done": sorted(done),
         }
+        meta.update(extra or {})
         meta_path = os.path.join(ck_dir, "meta.json")
         tmp = meta_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -257,7 +425,7 @@ class Pipeline:
         os.replace(tmp, meta_path)
 
     @staticmethod
-    def _load_checkpoint(ck_dir, total, pages, dpi):
+    def _load_checkpoint(ck_dir, total, pages, dpi, extra=None):
         """断点 meta 与当前参数一致时返回已完成页码集合, 否则返回 None。"""
         import json
         meta_path = os.path.join(ck_dir, "meta.json")
@@ -275,28 +443,88 @@ class Pipeline:
             or m.get("end") != (pages[1] if pages else None)
         ):
             return None
+        for key, value in (extra or {}).items():
+            if m.get(key) != value:
+                return None
         return set(m.get("done", []))
+
+    @staticmethod
+    def _save_text_page(ck_dir, page_no, items):
+        import json
+        path = os.path.join(ck_dir, f"p{page_no:04d}.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _load_text_page(ck_dir, page_no):
+        import json
+        path = os.path.join(ck_dir, f"p{page_no:04d}.json")
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _text_items(lines, translated):
+        """把译文整理成可写入文字层 PDF 的数据。"""
+        items = []
+        for line, text in zip(lines, translated):
+            if not text:
+                continue
+            first = line.regions[0] if line.regions else None
+            boxes = [
+                getattr(r, "bbox_pt", None) for r in (line.regions or [])
+            ]
+            boxes = [b for b in boxes if b]
+            if not boxes:
+                continue
+            bbox = (
+                min(b[0] for b in boxes),
+                min(b[1] for b in boxes),
+                max(b[2] for b in boxes),
+                max(b[3] for b in boxes),
+            )
+            items.append({
+                "bbox": [float(v) for v in bbox],
+                "text": text,
+                "font_size": float(
+                    getattr(first, "font_size_pt", None)
+                    or line.text_height or 10
+                ),
+                "color": list(getattr(first, "color", (0, 0, 0)) or (0, 0, 0)),
+                "vertical": bool(line.vertical),
+            })
+        return items
 
     def _rescue_low_conf(self, regions, img, dpi):
         """低置信度OCR结果修复: 裁图放大重识别
 
-        对置信度低但包含CJK字符的长行, 裁出放大2倍后重新OCR,
+        对置信度低但包含源语言字符的长行, 裁出放大2倍后重新OCR,
         如果新结果更可信则替换原结果。
         """
         import re as _re
 
-        cjk_re = _re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
+        script_re = _re.compile(self.languages.script_regex(self.source))
+        threshold = self.profile.option(
+            "OCR_CONFIDENCE_THRESHOLD",
+            getattr(self.config, "OCR_CONFIDENCE_THRESHOLD", 0.55),
+        )
         out = []
         rescued = 0
         for r in regions:
-            if r.score >= self.config.OCR_CONFIDENCE_THRESHOLD:
+            if r.score >= threshold:
                 out.append(r)
                 continue
             text = r.text.strip()
             if not text or len(text) < 8:
                 out.append(r)
                 continue
-            if len(cjk_re.findall(text)) / len(text) < 0.5:
+            if len(script_re.findall(text)) / len(text) < 0.5:
                 out.append(r)
                 continue
             crop = img.crop((r.x_min, r.y_min, r.x_max, r.y_max))
@@ -370,7 +598,52 @@ def main():
     parser.add_argument("--start", type=int, default=None, help="start page (1-based)")
     parser.add_argument("--end", type=int, default=None, help="end page (1-based)")
     parser.add_argument("--dpi", type=int, default=config.RENDER_DPI)
-    parser.add_argument("--lang", default="jpn+chi_sim")
+    languages = LanguageRegistry()
+    parser.add_argument(
+        "--lang",
+        default=None,
+        help="OCR 语言包 (默认按 --source 推导, 如 auto=jpn+chi_sim+eng)",
+    )
+    parser.add_argument(
+        "--source",
+        default=None,
+        choices=["auto"] + languages.codes(),
+        help="源语言 (默认取 Profile, 一般 auto 自动检测)",
+    )
+    parser.add_argument(
+        "--target",
+        default=None,
+        choices=languages.codes(),
+        help="目标语言 (默认取 Profile, 一般 zh)",
+    )
+    parser.add_argument(
+        "--profile", default="general",
+        help="行业/文档配置: general/comic 或 JSON/YAML 路径",
+    )
+    parser.add_argument(
+        "--profile-override", default=None,
+        help="单文档 Profile 覆盖文件 (JSON/YAML)",
+    )
+    parser.add_argument(
+        "--glossary", default=None,
+        help="术语表路径 (CSV/JSON), 覆盖 Profile.glossary",
+    )
+    parser.add_argument(
+        "--mode", default=None,
+        choices=["auto", "digital", "ocr", "hybrid"],
+        help="文本提取模式 (默认取 Profile)",
+    )
+    parser.add_argument(
+        "--output-mode", default="image",
+        choices=["image", "text"],
+        help="image=图片覆盖(默认), text=数字PDF可选中文本",
+    )
+    parser.add_argument(
+        "--illustrations",
+        default="auto",
+        choices=["auto", "translate", "skip"],
+        help="插图内文字: auto=按Profile, translate=翻译, skip=保留原文",
+    )
     parser.add_argument("--psm", type=int, default=11)
     parser.add_argument("--debug", action="store_true")
     parser.add_argument(
@@ -412,7 +685,20 @@ def main():
     pages = None
     if args.start or args.end:
         pages = (args.start or 1, args.end or 10 ** 9)
-    ocr = TesseractOCR(lang=args.lang, psm=args.psm)
+    profile = load_profile(args.profile, args.profile_override)
+    source = args.source or profile.default_source(
+        getattr(config, "DEFAULT_SOURCE", "auto")
+    )
+    target = args.target or profile.target_language or getattr(
+        config, "DEFAULT_TARGET", "zh"
+    )
+    glossary_path = args.glossary or profile.glossary
+    glossary = Glossary.load(glossary_path) if glossary_path else None
+    illustrations = None
+    if args.illustrations != "auto":
+        illustrations = args.illustrations == "translate"
+    ocr_lang = args.lang or languages.ocr_pack(source, target)
+    ocr = TesseractOCR(lang=ocr_lang, psm=args.psm)
     kwargs = {}
     interactive = False
     try:
@@ -446,8 +732,22 @@ def main():
     if kwargs.get("engine") == "llm":
         kwargs["max_batch_chars"] = getattr(config, "LLM_MAX_BATCH_CHARS", None)
         kwargs["max_batch_lines"] = getattr(config, "LLM_MAX_BATCH_LINES", None)
-    translator = Translator(**kwargs) if kwargs else None
-    pipeline = Pipeline(config, ocr, translator=translator)
+    translator = None
+    if kwargs:
+        kwargs["source"] = source
+        kwargs["target"] = target
+        kwargs["glossary"] = glossary
+        kwargs["protect_patterns"] = profile.protect_patterns
+        kwargs["prompt_role"] = profile.prompt_role
+        kwargs["prompt_extra"] = profile.prompt_extra
+        translator = Translator(**kwargs)
+    pipeline = Pipeline(
+        config, ocr, translator=translator,
+        source=source, target=target, profile=profile,
+        mode=args.mode, glossary=glossary,
+        output_mode=args.output_mode,
+        illustrations=illustrations,
+    )
     pipeline.run(
         args.input,
         output,
@@ -455,6 +755,8 @@ def main():
         dpi=args.dpi,
         debug=args.debug,
         fresh=args.fresh,
+        mode=args.mode,
+        output_mode=args.output_mode,
         workdir=os.path.dirname(os.path.abspath(output)),
     )
 

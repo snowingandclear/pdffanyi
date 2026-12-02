@@ -13,14 +13,13 @@ class FontManager:
     支持Noto Sans CJK、HarmonyOS Sans等常见字体。
     """
 
-    def __init__(self):
+    def __init__(self, candidates=None):
         """初始化字体管理器, 自动查找可用的中文字体
 
-        遍历config.FONT_CANDIDATES中列出的字体路径,
-        测试是否能正常渲染中文字符, 找到第一个可用的即停止。
+        优先使用传入的候选字体（Profile），否则回退 config.FONT_CANDIDATES。
         """
         self.font_path = None  # 找到的字体路径
-        for candidate in config.FONT_CANDIDATES:
+        for candidate in (candidates or config.FONT_CANDIDATES):
             # 检查字体文件是否存在
             if not os.path.exists(candidate):
                 continue
@@ -63,16 +62,28 @@ class Renderer:
     4. 绘制译文: 支持横排和竖排文字, 自动调整字号
     """
 
-    def __init__(self, image):
+    def __init__(self, image, fonts=None, min_font_size=None,
+                 max_font_size=None):
         """初始化渲染器
 
         Args:
             image: PIL Image 对象 (RGB模式)
+            fonts: 可复用的 FontManager
+            min_font_size: 最小字号（Profile 覆盖）
+            max_font_size: 最大字号（Profile 覆盖）
         """
         self.image = image
         # 将图片转换为numpy数组, 方便像素级操作
         self.arr = np.array(image.convert("RGB"), dtype=np.uint8)
-        self.fonts = FontManager()  # 字体管理器
+        self.fonts = fonts or FontManager()  # 字体管理器
+        self.min_font_size = (
+            min_font_size if min_font_size is not None
+            else config.FONT_SIZE_MIN
+        )
+        self.max_font_size = (
+            max_font_size if max_font_size is not None
+            else config.FONT_SIZE_MAX
+        )
 
     def sync(self):
         """同步numpy数组到PIL Image
@@ -306,7 +317,7 @@ class Renderer:
             (font, lines) 元组
         """
         start = text_height or box_h  # 初始字号
-        font_size = max(min(int(start), config.FONT_SIZE_MAX), config.FONT_SIZE_MIN)
+        font_size = max(min(int(start), self.max_font_size), self.min_font_size)
 
         while True:
             font = self.fonts.get_font(font_size)
@@ -321,7 +332,7 @@ class Renderer:
             total_h = len(lines) * ink_h + max(len(lines) - 1, 0) * 2
             # 检查是否适应
             fits = total_h <= box_h and font.getlength(text) <= box_w
-            if fits or font_size <= config.FONT_SIZE_MIN:
+            if fits or font_size <= self.min_font_size:
                 return font, lines
             # 字号太大, 减小1
             font_size -= 1
@@ -382,7 +393,7 @@ class Renderer:
         chars = list(text)  # 将文字拆分为单个字符
 
         start = text_height or box_w  # 初始字号
-        font_size = max(min(int(start), config.FONT_SIZE_MAX), config.FONT_SIZE_MIN)
+        font_size = max(min(int(start), self.max_font_size), self.min_font_size)
 
         # 自动调整字号
         while True:
@@ -392,7 +403,7 @@ class Renderer:
             cols = max(int(box_h // col_h), 1)  # 每列字符数
             n_cols = (len(chars) + cols - 1) // cols  # 总列数
             fits = n_cols * (ink_w + 2) <= box_w  # 检查宽度是否适应
-            if fits or font_size <= config.FONT_SIZE_MIN:
+            if fits or font_size <= self.min_font_size:
                 break
             font_size -= 1
 

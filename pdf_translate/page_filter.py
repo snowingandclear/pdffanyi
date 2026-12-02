@@ -2,6 +2,12 @@ import re
 
 import numpy as np
 
+from detect.boilerplate import (
+    compile_patterns,
+    in_margin,
+    is_page_number,
+    matches_any,
+)
 from pdf_translate.layout import group_lines
 
 CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
@@ -47,8 +53,19 @@ class PageFilter:
                  font_ratio_max=1.6, bright_threshold=0.78,
                  group_align_tol=60, group_font_min=0.88,
                  group_bright_min=0.78, tail_bright_min=0.65,
-                 group_span_min=0.08, vertical_span_min=0.15):
+                 group_span_min=0.08, vertical_span_min=0.15,
+                 profile=None, translate_illustrations=None):
         self.config = config
+        self.profile = profile
+        self.general = bool(
+            profile is not None
+            and getattr(profile, "filter_mode", "general") != "comic"
+        )
+        if translate_illustrations is None:
+            translate_illustrations = bool(
+                getattr(profile, "translate_illustrations", True)
+            )
+        self.translate_illustrations = bool(translate_illustrations)
         self.bg_unique_threshold = bg_unique_threshold
         self.complex_ratio = complex_ratio
         self.cjk_ratio = cjk_ratio
@@ -97,13 +114,31 @@ class PageFilter:
         )
         stats["long_blocks"] = (long_blocks, total)
 
-        for classifier in self._classifiers:
-            if classifier(img_arr, basic, stats):
-                return PageDecision(True, [], stats)
+        if self.general:
+            kept = [r for r in basic if (r.text or "").strip()]
+            lines = self._filter_lines_general(
+                group_lines(kept), img_arr, page_no
+            )
+            if not self.translate_illustrations:
+                lines = self._filter_illustration_lines(
+                    lines, img_arr, page_no
+                )
+            kept = [r for line in lines for r in line.regions]
+            stats["general_kept"] = (len(kept), total)
+            if not self.translate_illustrations:
+                stats["skipped_illustration_text"] = (
+                    total - len(kept), total
+                )
+            return PageDecision(False, kept, stats)
+
+        if not self.translate_illustrations:
+            for classifier in self._classifiers:
+                if classifier(img_arr, basic, stats):
+                    return PageDecision(True, [], stats)
 
         kept = [
             r for r in basic
-            if not self._is_art_text(r.text)
+            if (self.translate_illustrations or not self._is_art_text(r.text))
             and len(r.text) >= 2
             and not self._is_garbage_wide(r, img_arr)
         ]
@@ -160,6 +195,8 @@ class PageFilter:
         """
         if not lines:
             return lines
+        if self.general:
+            return self._filter_lines_general(lines, img_arr, page_no)
         self._ui_all_lines = [l for l in lines if not l.vertical]
         h_med = sorted(l.text_height for l in lines)[len(lines) // 2]
         page_h, page_w = img_arr.shape[:2]
@@ -182,7 +219,10 @@ class PageFilter:
                     line, page_no, img_arr, page_h, page_w):
                 out.append(line)
                 continue
-            if self._is_dialogue_bubble(line, img_arr, page_w):
+            if (
+                not self.translate_illustrations
+                and self._is_dialogue_bubble(line, img_arr, page_w)
+            ):
                 continue
             if not self._is_body_line(line, h_med, img_arr, page_h, page_w,
                                       groups, stacks):
@@ -195,7 +235,9 @@ class PageFilter:
                     out.append(line)
                 continue
             out.append(line)
-        art = self._art_regions(img_arr, page_no)
+        art = [] if self.translate_illustrations else self._art_regions(
+            img_arr, page_no
+        )
         if art:
             ui_ids = {id(l) for l in out
                       if self._is_forced_toc_line(l, force)
@@ -217,6 +259,94 @@ class PageFilter:
             out = [l for l in out
                    if id(l) in ui_ids
                    or not self._inside_skip_region(l, skip)]
+        return out
+
+    def _filter_illustration_lines(self, lines, img_arr, page_no=None):
+        """通用文档跳过插图/图表内文字，保留正文。"""
+        if not lines:
+            return lines
+        page_h, page_w = img_arr.shape[:2]
+        self._ui_all_lines = [line for line in lines if not line.vertical]
+        art = self._art_regions(img_arr, page_no)
+        out = []
+        for line in lines:
+            if self._is_hyphen_continuation(line, lines):
+                out.append(line)
+                continue
+            if self._is_dialogue_bubble(line, img_arr, page_w):
+                continue
+            if art and self._inside_art_region(line, art, img_arr, page_w):
+                continue
+            out.append(line)
+        return out
+
+    @staticmethod
+    def _is_hyphen_continuation(line, lines):
+        """判断短行是否为上一行连字符换行的延续。"""
+        text = (line.text or "").strip()
+        if not text or line.vertical:
+            return False
+        for prev in lines:
+            if prev is line or prev.vertical:
+                continue
+            prev_text = (prev.text or "").strip()
+            if not prev_text.endswith("-"):
+                continue
+            gap = line.y_min - prev.y_max
+            if not (0 <= gap <= max(6, 0.6 * line.text_height)):
+                continue
+            if abs(prev.x_min - line.x_min) <= max(
+                30, 0.5 * line.text_height
+            ):
+                return True
+        return False
+
+    def _filter_lines_general(self, lines, img_arr, page_no=None):
+        """通用文档过滤：只清理页眉页脚、页码、水印与空行。
+
+        与 comic 规则不同，这里不判断插画/对话气泡/UI，正文全部保留。
+        """
+        if not lines:
+            return lines
+        profile = self.profile
+        page_h, page_w = img_arr.shape[:2]
+        header_ratio = float(
+            profile.option("header_ratio", 0.07) if profile else 0.07
+        )
+        footer_ratio = float(
+            profile.option("footer_ratio", 0.07) if profile else 0.07
+        )
+        page_number_regex = (
+            profile.option("page_number_regex", "") if profile else ""
+        )
+        watermark_res = compile_patterns(
+            profile.option("watermark_patterns", []) if profile else []
+        )
+        translate_hf = bool(
+            getattr(profile, "translate_headers_footers", False)
+        )
+        translate_wm = bool(
+            getattr(profile, "translate_watermarks", False)
+        )
+        skip_regions = []
+        if profile is not None and page_no is not None:
+            skip_regions = (profile.skip_regions or {}).get(page_no, [])
+        out = []
+        for line in lines:
+            text = (line.text or "").strip()
+            if not text:
+                continue
+            if skip_regions and self._inside_skip_region(line, skip_regions):
+                continue
+            if is_page_number(text, page_number_regex):
+                continue
+            if not translate_wm and matches_any(text, watermark_res):
+                continue
+            if not translate_hf:
+                cy = (line.y_min + line.y_max) / 2
+                if in_margin(cy, page_h, header_ratio, footer_ratio) and len(text) <= 80:
+                    continue
+            out.append(line)
         return out
 
     def _is_forced_ui_region_line(self, line, page_no, img_arr, page_h, page_w):

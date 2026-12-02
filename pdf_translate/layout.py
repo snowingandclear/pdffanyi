@@ -144,7 +144,36 @@ def group_lines(regions):
     # 横排: 从上到下, 从左到右
     horizontal_lines.sort(key=lambda l: (l.y_min, l.x_min))
 
+    merged = []
+    for line in horizontal_lines:
+        if merged and _is_hyphen_continuation(merged[-1], line):
+            for region in line.regions:
+                merged[-1].union_with(region)
+            continue
+        merged.append(line)
+    horizontal_lines = merged
+
     return horizontal_lines + vertical_lines
+
+
+def _is_hyphen_continuation(prev, line):
+    """判断 line 是否紧接在以连字符结尾的 prev 后。"""
+    if prev.vertical or line.vertical:
+        return False
+    if not (prev.text or "").rstrip().endswith("-"):
+        return False
+    nxt = (line.text or "").lstrip()
+    if not nxt or not (nxt[0].islower() or nxt[0] == "-"):
+        return False
+    max_h = max(
+        prev.y_max - prev.y_min, line.y_max - line.y_min, 1
+    )
+    gap = line.y_min - prev.y_max
+    if not (0 <= gap <= max(int(0.6 * max_h), 6)):
+        return False
+    return abs(prev.x_min - line.x_min) <= max(
+        30, int(0.5 * max_h)
+    )
 
 
 def _horizontal_gap(a, b):

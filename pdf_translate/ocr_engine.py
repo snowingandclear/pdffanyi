@@ -210,6 +210,28 @@ class TesseractOCR:
         return regions
 
 
+def _is_cjk(char):
+    return (
+        "\u3400" <= char <= "\u9fff"
+        or "\u3040" <= char <= "\u30ff"
+        or "\uac00" <= char <= "\ud7af"
+    )
+
+
+def _needs_space(prev, nxt):
+    """拉丁文本单词间补空格, CJK 文本保持紧凑。"""
+    if not prev or not nxt:
+        return False
+    a, b = prev[-1], nxt[0]
+    if _is_cjk(a) or _is_cjk(b):
+        return False
+    if not (a.isascii() and b.isascii()):
+        return False
+    if a.isalnum() and b.isalnum():
+        return True
+    return a in ",.;:!?" and b.isalnum()
+
+
 class _RegionBuilder:
     """区域构建器: 将同一行的多个单词合并为一个OCRRegion
 
@@ -254,7 +276,9 @@ class _RegionBuilder:
             # 收集坐标
             xs.extend([left, left + width])
             ys.extend([top, top + height])
-            # 拼接文本
+            # 拼接文本 (拉丁单词间补空格)
+            if _needs_space(text, t):
+                text += " "
             text += t
             # 计算加权置信度 (长单词权重更高)
             w = max(len(t), 1)

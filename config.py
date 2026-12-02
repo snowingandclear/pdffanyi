@@ -22,6 +22,11 @@ _load_env_local()
 # 兜底处理, 这里保持宽松只挡纯噪声
 OCR_CONFIDENCE_THRESHOLD = 0.55
 RENDER_DPI = 216
+
+# 语言: 源语言 auto/zh/ja/en, 目标语言默认简体中文。
+# 具体各个引擎的代码映射由 languages/registry.py 管理。
+DEFAULT_SOURCE = "auto"
+DEFAULT_TARGET = "zh"
 FONT_SIZE_MIN = 10
 FONT_SIZE_MAX = 96
 LINE_PADDING = 2

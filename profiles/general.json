@@ -1,0 +1,37 @@
+{
+  "name": "general",
+  "source_languages": [
+    "auto"
+  ],
+  "target_language": "zh",
+  "extraction": "auto",
+  "filter_mode": "general",
+  "filters": [
+    "confidence",
+    "boilerplate"
+  ],
+  "translate_tables": true,
+  "translate_headers_footers": false,
+  "translate_watermarks": false,
+  "translate_ui": true,
+  "prompt_role": "你是专业翻译，忠实、准确，保留数字、单位、专有名词与原有结构。",
+  "prompt_extra": "不要解释、不要总结、不要添加原文没有的内容；保持段落、标题、列表与表格中的文字对应关系。",
+  "protect_patterns": [
+    "https?://[^\\s)）]+",
+    "[\\w.+-]+@[\\w-]+\\.[\\w.-]+",
+    "\\b[A-Za-z_][A-Za-z0-9_]*\\([^\\n()]*\\)"
+  ],
+  "font_candidates": [],
+  "min_font_size": 8,
+  "max_font_size": 96,
+  "filter_options": {
+    "header_ratio": 0.07,
+    "footer_ratio": 0.07,
+    "page_number_regex": "^[\\s\\-—–第页/共]*\\d{1,4}[\\s页/共]*$",
+    "watermark_patterns": [],
+    "min_digital_chars": 30,
+    "hybrid_min_digital_chars": 300,
+    "min_image_pixels": 120000
+  },
+  "translate_illustrations": true
+}
