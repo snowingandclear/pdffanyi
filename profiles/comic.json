@@ -215,5 +215,6 @@
       ]
     }
   },
-  "translate_illustrations": false
+  "translate_illustrations": false,
+  "layout_detector": "none"
 }

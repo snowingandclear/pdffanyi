@@ -39,6 +39,21 @@ ART_REGION_MIN_MX = 0.12
 ART_REGION_DILATE = 1
 ART_REGION_MIN_AREA = 300000
 ART_REGION_MAX_RATIO = 0.55
+# 可选灰度/线稿检测（默认关闭）。开启后把低饱和、暗色连续的
+# 大块区域也视为插画；正文文字通常由细小独立连通域组成，会被
+# ART_REGION_MIN_AREA 过滤。灰度线稿书可在 Profile.filter_options
+# 中设 ART_GRAY_ENABLED=true。
+ART_GRAY_ENABLED = False
+ART_GRAY_DARK = 0.72
+ART_GRAY_MAX_SAT = 0.12
+ART_GRAY_DILATE = 1
+# 单个文本 region 与插画区的重叠面积占自身面积达到该比例，
+# 或 region 中心点落在插画区内，即视为插画内文字。
+ART_TEXT_OVERLAP_RATIO = 0.35
+# 数字 PDF 的内嵌图片框也作为插画区（扫描件整页图会被最大占比过滤）。
+PDF_IMAGE_AS_ART = True
+PDF_IMAGE_MIN_AREA = 40000
+PDF_IMAGE_MAX_RATIO = 0.55
 ART_REGIONS_MANUAL = {
     # 12: 右側の途中経過イラスト（「ジジ」など原画内文字が誤読される）
     12: [(2880, 640, 3520, 1640)],

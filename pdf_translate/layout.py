@@ -86,16 +86,19 @@ def _overlap_ratio(a_y_min, a_y_max, b_y_min, b_y_max):
     return (hi - lo) / max(min(a_h, b_h), 1)
 
 
-def group_lines(regions):
+def group_lines(regions, group_key=None):
     """将OCR区域合并为文本行
 
     合并规则:
     1. 两个区域必须同为横排或同为竖排
     2. 纵向重叠比例 >= 0.6 (在同一水平线上)
     3. 水平间距 <= 0.5倍最大高度 (距离足够近)
+    4. 若提供 group_key, 只有 key 相同的区域才能合并
+       （用于阻止正文与插画区文字被并成一行）
 
     Args:
         regions: OCRRegion 列表
+        group_key: 可选, region -> 可比较的 key
 
     Returns:
         TextLine 列表 (横排在前, 竖排在后, 各自按位置排序)
@@ -110,6 +113,10 @@ def group_lines(regions):
         for line in lines:
             # 跳过方向不同的行 (横排 vs 竖排)
             if line.vertical != region.is_vertical():
+                continue
+            if group_key is not None and (
+                group_key(line.regions[0]) != group_key(region)
+            ):
                 continue
             # 计算纵向重叠比例
             ratio = _overlap_ratio(
@@ -146,7 +153,13 @@ def group_lines(regions):
 
     merged = []
     for line in horizontal_lines:
-        if merged and _is_hyphen_continuation(merged[-1], line):
+        same_group = (
+            not merged
+            or group_key is None
+            or group_key(merged[-1].regions[0]) == group_key(line.regions[0])
+        )
+        if (merged and same_group
+                and _is_hyphen_continuation(merged[-1], line)):
             for region in line.regions:
                 merged[-1].union_with(region)
             continue

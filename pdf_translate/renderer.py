@@ -63,7 +63,7 @@ class Renderer:
     """
 
     def __init__(self, image, fonts=None, min_font_size=None,
-                 max_font_size=None):
+                 max_font_size=None, protect_regions=None):
         """初始化渲染器
 
         Args:
@@ -71,6 +71,8 @@ class Renderer:
             fonts: 可复用的 FontManager
             min_font_size: 最小字号（Profile 覆盖）
             max_font_size: 最大字号（Profile 覆盖）
+            protect_regions: 保护区域框列表，擦除时不修改这些像素
+                             （skip 模式下用于保护插画）
         """
         self.image = image
         # 将图片转换为numpy数组, 方便像素级操作
@@ -84,6 +86,27 @@ class Renderer:
             max_font_size if max_font_size is not None
             else config.FONT_SIZE_MAX
         )
+        self.protect_mask = self._region_mask(
+            self.arr.shape[:2], protect_regions
+        )
+
+    @staticmethod
+    def _region_mask(shape, regions):
+        """把矩形区域列表转成布尔保护掩码，无区域时返回 None。"""
+        if not regions:
+            return None
+        h, w = shape
+        mask = np.zeros((h, w), dtype=bool)
+        for box in regions:
+            try:
+                x0, y0, x1, y1 = [int(round(float(v))) for v in box]
+            except (TypeError, ValueError):
+                continue
+            x0, y0 = max(x0, 0), max(y0, 0)
+            x1, y1 = min(x1, w), min(y1, h)
+            if x1 > x0 and y1 > y0:
+                mask[y0:y1, x0:x1] = True
+        return mask if mask.any() else None
 
     def sync(self):
         """同步numpy数组到PIL Image
@@ -137,7 +160,9 @@ class Renderer:
 
         Args:
             x_min, y_min, x_max, y_max: 文本框边界
-            words: 单词列表 (未使用, 保留接口)
+            words: 单词列表 [(text, (left, top, width, height), conf), ...]
+                   提供时只擦除单词框内的前景像素，避免整行外接框
+                   误擦插画/背景；无 words 时退回整框前景擦除。
         """
         # 采样背景色
         bg = self._sample_bg(self.arr, x_min, y_min, x_max, y_max)
@@ -147,8 +172,31 @@ class Renderer:
         by0 = max(y_min - pad, 0)
         bx1 = min(x_max + pad, self.arr.shape[1] - 1)
         by1 = min(y_max + pad, self.arr.shape[0] - 1)
-        # 擦除前景
-        self._erase_foreground(bx0, by0, bx1, by1, bg)
+        text_mask = None
+        if words:
+            text_mask = self._word_mask(bx0, by0, bx1, by1, words)
+        # 擦除前景（受单词掩码与插画保护掩码约束）
+        self._erase_foreground(bx0, by0, bx1, by1, bg, text_mask=text_mask)
+
+    def _word_mask(self, x0, y0, x1, y1, words, pad=1):
+        """把单词框转成擦除区域内的布尔掩码，无有效框时返回 None。"""
+        mask = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+        for item in words:
+            box = item
+            if (isinstance(item, (tuple, list)) and len(item) == 3
+                    and isinstance(item[1], (tuple, list))):
+                box = item[1]
+            try:
+                left, top, width, height = [float(v) for v in box[:4]]
+            except (TypeError, ValueError, IndexError):
+                continue
+            wx0 = max(int(round(left)) - pad, x0)
+            wy0 = max(int(round(top)) - pad, y0)
+            wx1 = min(int(round(left + width)) + pad, x1)
+            wy1 = min(int(round(top + height)) + pad, y1)
+            if wx1 > wx0 and wy1 > wy0:
+                mask[wy0 - y0:wy1 - y0, wx0 - x0:wx1 - x0] = True
+        return mask if mask.any() else None
 
     def _is_text_box(self, x0, y0, x1, y1, bg, max_fore_ratio=0.35):
         """判断区域是否为文字框
@@ -172,13 +220,15 @@ class Renderer:
         # 前景占比 = 距离大于60的像素比例
         return (dist > 60).mean() <= max_fore_ratio
 
-    def _erase_foreground(self, x0, y0, x1, y1, bg, diff_thresh=60):
+    def _erase_foreground(self, x0, y0, x1, y1, bg, diff_thresh=60,
+                          text_mask=None):
         """擦除前景: 将与背景色差异大的像素替换为背景色
 
         Args:
             x0, y0, x1, y1: 区域边界
             bg: 背景色RGB元组
             diff_thresh: 颜色差异阈值 (RGB差值之和)
+            text_mask: 可选的局部文字掩码，限制实际擦除范围
         """
         # 提取区域像素
         window = self.arr[y0:y1, x0:x1].astype(np.int32)
@@ -186,8 +236,12 @@ class Renderer:
         dist = np.abs(window - np.asarray(bg, dtype=np.int32)).sum(axis=2)
         # 创建前景掩码 (距离大于阈值的像素)
         mask = dist > diff_thresh
+        if text_mask is not None:
+            mask &= text_mask
+        if self.protect_mask is not None:
+            mask &= ~self.protect_mask[y0:y1, x0:x1]
         if not mask.any():
-            return  # 没有前景像素
+            return  # 没有需要擦除的前景像素
         # 将前景像素替换为背景色
         window[mask] = np.asarray(bg, dtype=np.int32)
         self.arr[y0:y1, x0:x1] = window.astype(np.uint8)

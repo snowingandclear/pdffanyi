@@ -96,6 +96,17 @@ class ExtractionRouter:
 
         return self._full_ocr(page_no, png_path, dpi, image)
 
+    def art_boxes(self, pdf_path, page_no, dpi):
+        """返回页面内嵌图片框，供插画/图表保护使用。"""
+        if self.image_text is None:
+            return []
+        try:
+            return self.image_text.image_boxes(
+                pdf_path, page_no, dpi, min_pixels=1
+            )
+        except Exception:
+            return []
+
     def _hybrid(self, pdf_path, page_no, dpi, digital, boxes):
         """图片 OCR 结果 + 图片外的数字文字；图片内数字文字由 OCR 取代。"""
         image_regions, _ = self.image_text.extract(

@@ -22,6 +22,7 @@ DEFAULTS = {
     "translate_watermarks": False,
     "translate_ui": True,
     "translate_illustrations": True,
+    "layout_detector": "none",
     "prompt_role": "你是专业翻译，忠实、准确，保留数字、单位、专有名词与原有结构。",
     "prompt_extra": "不要解释、不要总结、不要添加原文没有的内容。",
     "glossary": None,
@@ -86,6 +87,7 @@ class Profile:
         self.translate_watermarks = merged["translate_watermarks"]
         self.translate_ui = merged["translate_ui"]
         self.translate_illustrations = merged["translate_illustrations"]
+        self.layout_detector = merged["layout_detector"]
         self.prompt_role = merged["prompt_role"]
         self.prompt_extra = merged["prompt_extra"]
         self.glossary = merged["glossary"]

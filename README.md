@@ -111,6 +111,7 @@ python3 -m pdf_translate.pipeline 输入.pdf --debug
 - `--glossary terms.csv`: 术语表 `source,target,case_sensitive,note`，翻译前占位保护、翻译后还原，并注入 LLM 提示词。
 - `--mode auto`: 有文字层的数字 PDF 直接抽取；文字层很少且页面含大图时自动走 hybrid（图片区 OCR + 图片外数字文字）；扫描件自动回退 OCR。
 - `--output-mode text`: 仅适用于有数字文字层的 PDF，输出可选中、可复制的文本（需 pymupdf）。
+- Profile 的 `layout_detector` 可选 `none`（默认）/`pdf`/`docling`/`paddle`：启用后 figure/table/caption/formula 内文字不翻译、不重绘；可选后端未安装时自动回退阶段 1。
 
 ```bash
 # 英文数字 PDF，通用行业，带术语表

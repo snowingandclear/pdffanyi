@@ -10,6 +10,7 @@ from shutil import which
 from PIL import Image
 import numpy as np
 
+from detect.layout import build_layout_detector
 from extract.router import ExtractionRouter
 from glossary.loader import Glossary
 from languages.registry import LanguageRegistry
@@ -74,7 +75,7 @@ class Pipeline:
     def __init__(self, config, ocr=None, translator=None, page_filter=None,
                  source=None, target=None, profile=None, extractor=None,
                  mode=None, glossary=None, output_mode="image",
-                 illustrations=None):
+                 illustrations=None, layout_detector=None):
         """初始化翻译管道
 
         Args:
@@ -90,12 +91,20 @@ class Pipeline:
             glossary: 术语表路径或 Glossary
             output_mode: image(默认) / text(数字PDF可选中文本)
             illustrations: 插图内文字 None=按Profile / True=翻译 / False=保留原文
+            layout_detector: 版面检测器实例或 none/pdf/docling/paddle；
+                             None=按 Profile.layout_detector
         """
         self.config = config
         self.languages = LanguageRegistry()
         if profile is None or isinstance(profile, str):
             profile = load_profile(profile or "general")
         self.profile = profile
+        if layout_detector is None:
+            layout_detector = getattr(profile, "layout_detector", "none")
+        if isinstance(layout_detector, str):
+            self.layout_detector = build_layout_detector(layout_detector)
+        else:
+            self.layout_detector = layout_detector
         self.source = (
             source
             or profile.default_source(getattr(config, "DEFAULT_SOURCE", "auto"))
@@ -248,7 +257,22 @@ class Pipeline:
                     flush=True,
                 )
                 img_arr = np.asarray(img)
-                decision = self.page_filter.apply(img_arr, regions, page_no + 1)
+                art_boxes = []
+                if hasattr(self.router, "art_boxes"):
+                    art_boxes = self.router.art_boxes(
+                        pdf_path, page_no + 1, dpi
+                    )
+                layout_boxes = self._detect_layout_boxes(
+                    img_arr, pdf_path, page_no + 1, dpi
+                )
+                protected = [
+                    tuple(box.bbox) for box in layout_boxes
+                    if box.protected
+                ]
+                decision = self.page_filter.apply(
+                    img_arr, regions, page_no + 1, art_regions=art_boxes,
+                    protected_regions=protected,
+                )
                 kept = decision.kept
                 stats = decision.stats
                 stats_str = ", ".join(
@@ -259,7 +283,13 @@ class Pipeline:
                     f"(插画页={decision.is_illustration_page}, {stats_str})",
                     flush=True,
                 )
-                lines = group_lines(kept)
+                lines = group_lines(
+                    kept,
+                    group_key=self.page_filter.art_group_key(
+                        list(decision.art_regions)
+                        + list(decision.protected_regions)
+                    ),
+                )
                 if lines:
                     page_source = self.source
                     if page_source in ("auto", "", None):
@@ -286,10 +316,16 @@ class Pipeline:
                         text_pages[page_no + 1] = items
                         self._save_text_page(ck_dir, page_no + 1, items)
                     else:
+                        protect_regions = list(
+                            decision.protected_regions
+                        )
+                        if not self.page_filter.translate_illustrations:
+                            protect_regions.extend(decision.art_regions)
                         renderer = Renderer(
                             img, fonts=self.fonts,
                             min_font_size=self.profile.min_font_size,
                             max_font_size=self.profile.max_font_size,
+                            protect_regions=protect_regions or None,
                         )
                         for line, zh in zip(lines, translated):
                             if not zh:
@@ -367,7 +403,28 @@ class Pipeline:
                 self.router.close()
             except Exception:
                 pass
+            if self.layout_detector is not None:
+                try:
+                    self.layout_detector.close()
+                except Exception:
+                    pass
         print(f"\nDONE: {output_path} ({len(jpegs)} pages)")
+
+    def _detect_layout_boxes(self, img_arr, pdf_path, page_no, dpi):
+        """调用可选版面检测；失败时仅记录并回退（返回空列表）。"""
+        if self.layout_detector is None:
+            return []
+        try:
+            return self.layout_detector.detect(
+                img_arr, pdf_path=pdf_path, page_no=page_no, dpi=dpi
+            ) or []
+        except Exception as e:
+            print(
+                f"[page {page_no}] layout 检测失败，回退阶段1: "
+                f"{str(e)[:100]}",
+                flush=True,
+            )
+            return []
 
     @staticmethod
     def _checkpoint_dir(output_path):

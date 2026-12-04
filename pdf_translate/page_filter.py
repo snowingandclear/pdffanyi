@@ -16,10 +16,13 @@ CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
 class PageDecision:
     """页面过滤结果"""
 
-    def __init__(self, is_illustration_page, kept, stats):
+    def __init__(self, is_illustration_page, kept, stats, art_regions=None,
+                 protected_regions=None):
         self.is_illustration_page = is_illustration_page
         self.kept = kept
         self.stats = stats
+        self.art_regions = list(art_regions or [])
+        self.protected_regions = list(protected_regions or [])
 
     def should_translate(self):
         return self.kept
@@ -83,15 +86,35 @@ class PageFilter:
         self.tail_bright_min = tail_bright_min
         self.group_span_min = group_span_min
         self.vertical_span_min = vertical_span_min
+        self.art_text_overlap_ratio = float(
+            getattr(config, "ART_TEXT_OVERLAP_RATIO", 0.35)
+        )
         self._classifiers = [self._default_classifier]
         self._art_regions_cache = {}
+        self._art_extra = []
 
     def add_classifier(self, fn):
         """追加页面分类器 fn(img_arr, regions) -> bool"""
         self._classifiers.append(fn)
         return self
 
-    def apply(self, img_arr, regions, page_no=None):
+    def art_group_key(self, art_regions):
+        """返回 group_lines 用的分组键：插画内/外文字不互相合并。"""
+        if not art_regions:
+            return None
+
+        def key(region):
+            for index, art in enumerate(art_regions):
+                if self._region_in_art(region, [art]):
+                    return index
+            return -1
+
+        return key
+
+    def apply(self, img_arr, regions, page_no=None, art_regions=None,
+              protected_regions=None):
+        self._art_extra = list(art_regions or [])
+        protected = list(protected_regions or [])
         basic = [
             r for r in regions
             if r.score >= self.config.OCR_CONFIDENCE_THRESHOLD
@@ -99,11 +122,31 @@ class PageFilter:
         ]
         stats = {}
         if not basic:
-            return PageDecision(False, [], stats)
+            return PageDecision(False, [], stats, protected_regions=protected)
+        total = len(basic)
+        need_art = (
+            not self.translate_illustrations or bool(self._art_extra)
+        )
+        art = (
+            self._art_regions(img_arr, page_no) if need_art else []
+        )
+        if protected:
+            basic = [
+                r for r in basic if not self._region_in_art(r, protected)
+            ]
+            if not basic:
+                stats["skipped_layout_text"] = (total, total)
+                return PageDecision(
+                    False, [], stats, art, protected
+                )
+        if art and not self.translate_illustrations:
+            basic = [r for r in basic if not self._region_in_art(r, art)]
+            if not basic:
+                stats["skipped_illustration_text"] = (total, total)
+                return PageDecision(False, [], stats, art, protected)
         bg_uniqs = [r.bg_unique_colors(img_arr) for r in basic]
         cjk_blocks = sum(1 for r in basic if CJK_RE.search(r.text))
         complex_blocks = sum(1 for u in bg_uniqs if u > self.bg_unique_threshold)
-        total = len(basic)
         stats["complex_background"] = (complex_blocks, total)
         stats["cjk_blocks"] = (cjk_blocks, total)
         page_dim = max(float(img_arr.shape[0]), float(img_arr.shape[1]))
@@ -114,10 +157,12 @@ class PageFilter:
         )
         stats["long_blocks"] = (long_blocks, total)
 
+        group_key = self.art_group_key(list(art) + protected)
+
         if self.general:
             kept = [r for r in basic if (r.text or "").strip()]
             lines = self._filter_lines_general(
-                group_lines(kept), img_arr, page_no
+                group_lines(kept, group_key=group_key), img_arr, page_no
             )
             if not self.translate_illustrations:
                 lines = self._filter_illustration_lines(
@@ -129,12 +174,12 @@ class PageFilter:
                 stats["skipped_illustration_text"] = (
                     total - len(kept), total
                 )
-            return PageDecision(False, kept, stats)
+            return PageDecision(False, kept, stats, art, protected)
 
         if not self.translate_illustrations:
             for classifier in self._classifiers:
                 if classifier(img_arr, basic, stats):
-                    return PageDecision(True, [], stats)
+                    return PageDecision(True, [], stats, art, protected)
 
         kept = [
             r for r in basic
@@ -158,12 +203,14 @@ class PageFilter:
                 r.text = ""
         kept = [r for r in kept if r.text]
         stats["skipped_illustration_text"] = (total - len(kept), total)
-        lines = self.filter_lines(group_lines(kept), img_arr, page_no)
+        lines = self.filter_lines(
+            group_lines(kept, group_key=group_key), img_arr, page_no
+        )
         kept = [r for line in lines for r in line.regions]
         stats["skipped_embedded_text"] = (
             total - len(kept), total
         )
-        return PageDecision(False, kept, stats)
+        return PageDecision(False, kept, stats, art, protected)
 
     def filter_lines(self, lines, img_arr, page_no=None):
         """过滤嵌入图片中的文字（插画标注/软件界面/面板标签等）。
@@ -482,21 +529,76 @@ class PageFilter:
         ART_REGIONS_MANUAL 中配置了区域，则手动区优先
         （替换自动检测），新页面只需改 config 无需改代码。
 
+        数字 PDF 的内嵌图片框（apply 的 art_regions 参数）会合并进
+        自动检测结果；覆盖整页的扫描图按最大占比过滤，不影响正文。
+
         手动区先优先，避免把大截图/工具条误判为插画。
         """
         if not getattr(self.config, "ART_REGION_ENABLED", True):
             return []
-        if page_no in self._art_regions_cache:
+        extra = list(self._art_extra)
+        if page_no in self._art_regions_cache and not extra:
             return self._art_regions_cache[page_no]
         manual = getattr(self.config, "ART_REGIONS_MANUAL", {}).get(
             page_no)
-        regions = (
-            list(manual)
-            if manual is not None
-            else self._detect_art_regions(img_arr)
-        )
-        self._art_regions_cache[page_no] = regions
+        if manual is not None:
+            # 手动区优先，替换自动检测与 PDF 图片框。
+            regions = list(manual)
+            extra = []
+        else:
+            regions = self._detect_art_regions(img_arr)
+            if getattr(self.config, "ART_GRAY_ENABLED", False):
+                regions = regions + self._detect_gray_regions(img_arr)
+            regions = self._merge_extra_art(regions, extra, img_arr)
+        if not extra:
+            self._art_regions_cache[page_no] = regions
         return regions
+
+    def _merge_extra_art(self, regions, extra, img_arr):
+        """把 PDF 内嵌图片框合并为插画区，过滤过小/整页图。"""
+        if not extra or not getattr(self.config, "PDF_IMAGE_AS_ART", True):
+            return regions
+        h, w = img_arr.shape[:2]
+        page_area = max(h * w, 1)
+        min_area = float(getattr(self.config, "PDF_IMAGE_MIN_AREA", 40000))
+        max_ratio = float(getattr(self.config, "PDF_IMAGE_MAX_RATIO", 0.55))
+        out = list(regions)
+        for box in extra:
+            try:
+                x0, y0, x1, y1 = [int(round(float(v))) for v in box]
+            except (TypeError, ValueError):
+                continue
+            x0, y0 = max(x0, 0), max(y0, 0)
+            x1, y1 = min(x1, w), min(y1, h)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            area = (x1 - x0) * (y1 - y0)
+            if area < min_area or area > page_area * max_ratio:
+                continue
+            out.append((x0, y0, x1, y1))
+        return out
+
+    def _region_in_art(self, region, art_regions):
+        """region 是否属于插画区：中心落入或重叠面积占比达标。"""
+        if not art_regions:
+            return False
+        x0 = max(int(region.x_min), 0)
+        y0 = max(int(region.y_min), 0)
+        x1 = max(int(region.x_max), x0 + 1)
+        y1 = max(int(region.y_max), y0 + 1)
+        area = max((x1 - x0) * (y1 - y0), 1)
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        for ax0, ay0, ax1, ay1 in art_regions:
+            if ax0 <= cx <= ax1 and ay0 <= cy <= ay1:
+                return True
+            ix0, iy0 = max(x0, ax0), max(y0, ay0)
+            ix1, iy1 = min(x1, ax1), min(y1, ay1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            if (ix1 - ix0) * (iy1 - iy0) / area >= self.art_text_overlap_ratio:
+                return True
+        return False
 
     def _detect_art_regions(self, img_arr):
         step = getattr(self.config, "ART_REGION_STEP", 8)
@@ -516,6 +618,32 @@ class PageFilter:
             n[:, 1:] |= mask[:, :-1]
             n[:, :-1] |= mask[:, 1:]
             mask |= n
+        return self._mask_to_regions(mask, step)
+
+    def _detect_gray_regions(self, img_arr):
+        """可选灰度/线稿检测：低饱和暗色连续大块。默认关闭。"""
+        if not getattr(self.config, "ART_GRAY_ENABLED", False):
+            return []
+        step = getattr(self.config, "ART_REGION_STEP", 8)
+        rgb = img_arr[::step, ::step].astype(np.float32) / 255.0
+        mx = rgb.max(axis=2)
+        mn = rgb.min(axis=2)
+        sat = np.where(mx > 0.12, (mx - mn) / np.maximum(mx, 1e-6), 0.0)
+        gray = rgb.mean(axis=2)
+        mask = (
+            sat < getattr(self.config, "ART_GRAY_MAX_SAT", 0.12)
+        ) & (gray < getattr(self.config, "ART_GRAY_DARK", 0.72))
+        for _ in range(getattr(self.config, "ART_GRAY_DILATE", 1)):
+            n = np.zeros_like(mask)
+            n[1:, :] |= mask[:-1, :]
+            n[:-1, :] |= mask[1:, :]
+            n[:, 1:] |= mask[:, :-1]
+            n[:, :-1] |= mask[:, 1:]
+            mask |= n
+        return self._mask_to_regions(mask, step)
+
+    def _mask_to_regions(self, mask, step):
+        """把降采样二值掩码转成页面坐标矩形列表。"""
         h, w = mask.shape
         lab = np.zeros((h, w), dtype=np.int32)
         cur = 0
@@ -541,6 +669,8 @@ class PageFilter:
                         lab[cy, cx + 1] = cur
                         stack.append((cy, cx + 1))
         regions = []
+        min_area = getattr(self.config, "ART_REGION_MIN_AREA", 300000)
+        max_ratio = getattr(self.config, "ART_REGION_MAX_RATIO", 0.55)
         page_area = max(h * w * step * step, 1)
         for i in range(1, cur + 1):
             ys, xs = np.where(lab == i)
@@ -550,25 +680,25 @@ class PageFilter:
             r = (int(xs.min() * step), int(ys.min() * step),
                  int(xs.max() * step + step), int(ys.max() * step + step))
             if ((r[2] - r[0]) * (r[3] - r[1])
-                    > page_area * getattr(self.config, "ART_REGION_MAX_RATIO", 0.55)):
+                    > page_area * max_ratio):
                 continue
             regions.append(r)
         return regions
 
     def _inside_art_region(self, line, art_regions, img_arr=None,
                        page_w=None):
-        cx = (line.x_min + line.x_max) // 2
-        cy = (line.y_min + line.y_max) // 2
-        for x0, y0, x1, y1 in art_regions:
-            if not (x0 <= cx <= x1 and y0 <= cy <= y1):
-                continue
-            if (img_arr is not None and page_w is not None
-                    and line.x_max - line.x_min
-                    >= self.text_width_ratio * page_w
-                    and self._line_brightness(line, img_arr) >= 0.70):
-                return False
-            return True
-        return False
+        """行内任一 region 属于插画区即视为插画内文字。
+
+        不再只看整行中心点，也不再对“又宽又亮”的行放行：
+        后者会把插画里的大字误判为正文，正是 skip 失效的原因之一。
+        """
+        if not art_regions:
+            return False
+        regions = getattr(line, "regions", None) or [line]
+        return any(
+            self._region_in_art(region, art_regions)
+            for region in regions
+        )
 
     def _is_forced_toc_line(self, line, force_regions):
         """目录/索引页强制翻译: 行框完整包含于手动框区内即放行。

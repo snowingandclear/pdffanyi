@@ -2,7 +2,7 @@
 
 高精度 PDF 翻译工具：把日文绘画教程 PDF 逐页渲染、OCR、过滤、翻译、擦除原文、重绘中文，最后合成新的 PDF。核心思路是 **“图片级覆盖重绘”**，因此输出 PDF 保留原版式和图片（文字不可选中）。
 
-> 通用化重构后新增：`languages/`（语言注册表）、`profiles/`（general/comic 行业配置）、`glossary/`（术语表与占位保护）、`extract/`（数字文字层 + OCR 双路径）、`detect/`（语言/页眉页脚检测）、`pdf_translate/textpdf.py`（可选可选中文本输出）。CLI 新增 `--source/--target/--profile/--glossary/--mode/--output-mode`。
+> 通用化重构后新增：`languages/`（语言注册表）、`profiles/`（general/comic 行业配置）、`glossary/`（术语表与占位保护）、`extract/`（数字文字层 + OCR 双路径）、`detect/`（语言/页眉页脚/可选版面检测）、`pdf_translate/textpdf.py`（可选可选中文本输出）。CLI 新增 `--source/--target/--profile/--glossary/--mode/--output-mode`。
 
 ---
 

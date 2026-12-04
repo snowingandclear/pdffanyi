@@ -33,5 +33,6 @@
     "hybrid_min_digital_chars": 300,
     "min_image_pixels": 120000
   },
-  "translate_illustrations": true
+  "translate_illustrations": true,
+  "layout_detector": "none"
 }

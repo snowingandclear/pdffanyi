@@ -126,3 +126,139 @@ def test_group_lines_merges_hyphen_continuation():
 def test_profile_illustration_defaults():
     assert load_profile("general").translate_illustrations is True
     assert load_profile("comic").translate_illustrations is False
+
+
+def test_skip_illustrations_drops_wide_bright_art_text():
+    import numpy as np
+    from profiles.loader import Profile
+
+    data = load_profile("general").to_dict()
+    data["filter_options"]["ART_REGIONS_MANUAL"] = {1: [[0, 0, 1000, 500]]}
+    profile = Profile(data)
+    img = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    pf = PageFilter(
+        profile.filter_config(config), profile=profile,
+        translate_illustrations=False,
+    )
+    regions = [FakeRegion("大きな挿絵文字", 100, 200, 900, 300)]
+    decision = pf.apply(img, regions, page_no=1)
+    assert decision.kept == []
+
+
+def test_skip_illustrations_prefilters_art_before_line_merge():
+    import numpy as np
+    from profiles.loader import Profile
+
+    data = load_profile("general").to_dict()
+    data["filter_options"]["ART_REGIONS_MANUAL"] = {1: [[0, 0, 520, 500]]}
+    profile = Profile(data)
+    img = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    pf = PageFilter(
+        profile.filter_config(config), profile=profile,
+        translate_illustrations=False,
+    )
+    regions = [
+        FakeRegion("挿絵の文字", 100, 300, 520, 340),
+        FakeRegion("正文内容です", 540, 300, 900, 340),
+    ]
+    decision = pf.apply(img, regions, page_no=1)
+    assert [r.text for r in decision.kept] == ["正文内容です"]
+
+
+def test_pdf_image_boxes_are_used_as_art_regions():
+    import numpy as np
+    from profiles.loader import Profile
+
+    data = load_profile("general").to_dict()
+    data["filter_options"]["ART_REGIONS_MANUAL"] = {}
+    profile = Profile(data)
+    img = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    pf = PageFilter(
+        profile.filter_config(config), profile=profile,
+        translate_illustrations=False,
+    )
+    regions = [
+        FakeRegion("图表文字", 100, 100, 600, 140),
+        FakeRegion("正文内容", 100, 700, 700, 740),
+    ]
+    decision = pf.apply(
+        img, regions, page_no=1,
+        art_regions=[(0, 0, 1000, 500)],
+    )
+    assert [r.text for r in decision.kept] == ["正文内容"]
+
+
+def test_full_page_pdf_image_box_is_ignored():
+    import numpy as np
+    from profiles.loader import Profile
+
+    data = load_profile("general").to_dict()
+    data["filter_options"]["ART_REGIONS_MANUAL"] = {}
+    profile = Profile(data)
+    img = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    pf = PageFilter(
+        profile.filter_config(config), profile=profile,
+        translate_illustrations=False,
+    )
+    regions = [FakeRegion("正文内容", 100, 700, 700, 740)]
+    decision = pf.apply(
+        img, regions, page_no=1,
+        art_regions=[(0, 0, 1000, 1200)],
+    )
+    assert [r.text for r in decision.kept] == ["正文内容"]
+
+
+def test_group_lines_group_key_prevents_cross_region_merge():
+    from pdf_translate.layout import group_lines
+
+    regions = [
+        FakeRegion("插图文字", 100, 300, 520, 340),
+        FakeRegion("正文内容", 540, 300, 900, 340),
+    ]
+    lines = group_lines(
+        regions, group_key=lambda r: r.text.startswith("正文")
+    )
+    assert len(lines) == 2
+
+
+def test_optional_gray_lineart_detection():
+    import numpy as np
+    from profiles.loader import Profile
+
+    data = load_profile("general").to_dict()
+    data["filter_options"]["ART_REGIONS_MANUAL"] = {}
+    data["filter_options"]["ART_GRAY_ENABLED"] = True
+    profile = Profile(data)
+    img = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    img[200:900, 150:850] = (80, 80, 80)
+    pf = PageFilter(
+        profile.filter_config(config), profile=profile,
+        translate_illustrations=False,
+    )
+    regions = [
+        FakeRegion("线稿内文字", 300, 300, 700, 340),
+        FakeRegion("正文内容", 100, 1000, 700, 1040),
+    ]
+    decision = pf.apply(img, regions, page_no=1)
+    assert [r.text for r in decision.kept] == ["正文内容"]
+
+
+def test_layout_protected_regions_are_not_translated():
+    import numpy as np
+    from profiles.loader import Profile
+
+    data = load_profile("general").to_dict()
+    data["filter_options"]["ART_REGIONS_MANUAL"] = {}
+    profile = Profile(data)
+    img = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    pf = PageFilter(profile.filter_config(config), profile=profile)
+    regions = [
+        FakeRegion("図表の文字", 100, 100, 600, 140),
+        FakeRegion("本文内容", 100, 700, 700, 740),
+    ]
+    decision = pf.apply(
+        img, regions, page_no=1,
+        protected_regions=[(0, 0, 800, 400)],
+    )
+    assert [r.text for r in decision.kept] == ["本文内容"]
+    assert decision.protected_regions == [(0, 0, 800, 400)]

@@ -306,25 +306,53 @@ class Translator:
             prompt += "\n" + extra
         return prompt
 
-    def _translate_llm(self, text, src, dst, extra_prompt=""):
-        """LLM 翻译: 通过 OpenAI 兼容 API 翻译"""
-        from openai import OpenAI
-
-        client = OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=60)
+    def _llm_chat(self, messages):
+        """调用 OpenAI 兼容接口；未安装 openai 时退回 requests。"""
+        try:
+            from openai import OpenAI
+        except ImportError:
+            return self._llm_chat_http(messages)
+        client = OpenAI(api_key=self.api_key, base_url=self.base_url,
+                        timeout=60)
         resp = client.chat.completions.create(
             model=self.model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": self._llm_system_prompt(
-                        src, dst, extra_prompt
-                    ),
-                },
-                {"role": "user", "content": text},
-            ],
+            messages=messages,
             temperature=self.temperature,
         )
-        content = resp.choices[0].message.content
+        return resp.choices[0].message.content or ""
+
+    def _llm_chat_http(self, messages):
+        """纯 requests 的 OpenAI 兼容调用（无需 openai 依赖）。"""
+        url = self.base_url.rstrip("/") + "/chat/completions"
+        resp = self.session.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": self.model,
+                "messages": messages,
+                "temperature": self.temperature,
+            },
+            timeout=60,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        try:
+            return data["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as e:
+            raise RuntimeError(f"LLM 响应格式异常: {str(data)[:120]}") from e
+
+    def _translate_llm(self, text, src, dst, extra_prompt=""):
+        """LLM 翻译: 通过 OpenAI 兼容 API 翻译"""
+        content = self._llm_chat([
+            {
+                "role": "system",
+                "content": self._llm_system_prompt(src, dst, extra_prompt),
+            },
+            {"role": "user", "content": text},
+        ])
         return (content or "").strip()
 
     def _translate_opencode(self, text, src, dst, extra_prompt=""):
@@ -440,7 +468,7 @@ class Translator:
         try:
             if context and self.engine in ("llm", "opencode"):
                 content = self._translate_text_with_context(
-                    payload, context, source=source,
+                    payload, context, src=source,
                     extra_prompt=extra_prompt,
                 )
             else:
@@ -485,25 +513,16 @@ class Translator:
     def _translate_llm_with_context(self, text, context, src, dst,
                                     extra_prompt=""):
         """带上下文的 LLM 翻译"""
-        from openai import OpenAI
-
         context_text = "\n".join(f"[前文] {t}" for t in context[-12:])  # 最近 12 行上下文
         extra = "根据前文上下文保持译文连贯性。"
         if extra_prompt:
             extra += "\n" + extra_prompt
         system_prompt = self._llm_system_prompt(src, dst, extra)
         user_content = f"前文译文:\n{context_text}\n\n待翻译:\n{text}" if context_text else text
-
-        client = OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=60)
-        resp = client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            temperature=self.temperature,
-        )
-        content = resp.choices[0].message.content
+        content = self._llm_chat([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ])
         return (content or "").strip()
 
     def _translate_opencode_with_context(self, text, context, src, dst,

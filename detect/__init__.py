@@ -5,6 +5,11 @@ from detect.boilerplate import (
     matches_any,
 )
 from detect.language import detect, detect_lines
+from detect.layout import (
+    LayoutBox,
+    LayoutDetector,
+    build_layout_detector,
+)
 
 __all__ = [
     "compile_patterns",
@@ -13,4 +18,7 @@ __all__ = [
     "matches_any",
     "detect",
     "detect_lines",
+    "LayoutBox",
+    "LayoutDetector",
+    "build_layout_detector",
 ]

@@ -49,12 +49,16 @@ class ImageTextExtractor:
         self._path = pdf_path
         return self._doc
 
-    def image_boxes(self, pdf_path, page_no, dpi):
-        """返回页面中值得 OCR 的大图框（页面像素坐标）。
+    def image_boxes(self, pdf_path, page_no, dpi, min_pixels=None):
+        """返回页面中的大图框（页面像素坐标）。
 
-        同时用于判断该页是否需要走 hybrid 提取。
+        默认按 min_image_pixels 过滤；layout/插画保护场景可传
+        min_pixels=1 获取全部内嵌图片框。
         """
         scale = float(dpi) / 72.0
+        if min_pixels is None:
+            min_pixels = self.min_image_pixels
+        min_pixels = int(min_pixels)
         try:
             doc = self._open(pdf_path)
             page = doc[page_no - 1]
@@ -68,7 +72,7 @@ class ImageTextExtractor:
             return []
         for item in images:
             xref, width, height = item[0], item[2], item[3]
-            if xref in seen or width * height < self.min_image_pixels:
+            if xref in seen or width * height < min_pixels:
                 continue
             seen.add(xref)
             try:
